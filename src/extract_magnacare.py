@@ -17,16 +17,34 @@ import xlsxwriter
 
 PART_ROWS = 1_000_000  # Excel's sheet limit is 1,048,576 rows
 
-PROVIDER_HEADERS = ["Provider Group ID", "Network Name", "Tax ID Type", "Tax ID (TIN)",
-                    "Provider / Business Name", "NPI"]
-RATE_HEADERS = [
-    "Payer Name", "Payer Type", "File Last Updated Date", "Negotiation Arrangement",
-    "Code Type", "Code Type Version", "Billing Code", "Service Name",
-    "Service Description", "Rate Type", "Negotiated Rate", "Billing Class",
-    "Care Setting", "Place of Service (POS) Code", "POS Description",
-    "CPT/HCPCS Modifier", "Rate Expiration Date", "Additional Information",
-    "Provider Group IDs", "Unmatched Provider Group IDs",
+# (column title, group, width, plain-English meaning); order = order in the sheet
+RATE_COLUMNS = [
+    ("Code Type", "Service", 18, "Coding system: CPT, HCPCS, ICD, Revenue Code, MS-DRG"),
+    ("Billing Code", "Service", 14, "Code identifying the service or item"),
+    ("Service Name", "Service", 38, "Name of the service"),
+    ("Rate Type", "Price", 14, "How to read the rate: negotiated, per diem or percentage"),
+    ("Negotiated Rate", "Price", 17, "Dollars, or percent of billed charges for percentage rows"),
+    ("Billing Class", "Price", 15, "Professional (clinician) or Institutional (facility)"),
+    ("Care Setting", "Price", 14, "Setting the rate applies to, e.g. outpatient"),
+    ("POS Code", "Where", 14, "Place of Service code: where care is given"),
+    ("POS Description", "Where", 34, "Meaning of the POS code"),
+    ("CPT/HCPCS Modifier", "Where", 20, "Extra detail on how the service was performed"),
+    ("Provider Group IDs", "Provider", 28, "Look these up in the Providers sheet"),
+    ("Unmatched Provider Group IDs", "Provider", 30, "IDs with no provider details in the source file"),
+    ("Rate Expiration Date", "Other", 20, "Last day the rate is valid"),
+    ("Negotiation Arrangement", "Other", 24, "Payment arrangement, e.g. Fee-for-Service"),
+    ("Code Type Version", "Other", 18, "Version of the coding system"),
+    ("Service Description", "Other", 38, "Description of the service"),
+    ("Additional Information", "Other", 30, "Extra notes from the source file"),
 ]
+RATE_HEADERS = [c[0] for c in RATE_COLUMNS]
+RATE_COLUMN = RATE_HEADERS.index("Negotiated Rate")
+
+COLORS = {"Service": "#1F4E78", "Price": "#375623", "Where": "#7030A0",
+          "Provider": "#833C0C", "Other": "#595959"}
+CODE_TYPES = {"RC": "Revenue Code", "CSTM-ALL": "All codes (custom)"}
+ARRANGEMENTS = {"ffs": "Fee-for-Service", "bundle": "Bundle", "capitation": "Capitation"}
+
 
 POS = {
     "01": "Pharmacy", "02": "Telehealth (patient not at home)",
@@ -85,36 +103,76 @@ def provider_rows(path):
 
 
 def rate_rows(path):
-    head = read_metadata(path)
     known = {r["provider_group_id"] for r in items(path, "provider_references.item")}
     for item in items(path, "in_network.item"):
-        service = [item.get(k) for k in (
-            "negotiation_arrangement", "billing_code_type", "billing_code_type_version",
-            "billing_code", "name", "description")]
+        code_type = item.get("billing_code_type")
+        arrangement = item.get("negotiation_arrangement")
         for rate in item["negotiated_rates"]:
             ids = rate.get("provider_references", [])
             found = join(i for i in ids if i in known)
             missing = join(i for i in ids if i not in known)
             for p in rate["negotiated_prices"]:
-                yield head + service + [
-                    p.get("negotiated_type"), p.get("negotiated_rate"),
-                    p.get("billing_class"), p.get("setting"),
+                yield [
+                    CODE_TYPES.get(code_type, code_type), item.get("billing_code"),
+                    item.get("name"), p.get("negotiated_type"), p.get("negotiated_rate"),
+                    (p.get("billing_class") or "").title(),
+                    (p.get("setting") or "").title(),
                     join(p.get("service_code")), pos_names(p.get("service_code")),
-                    join(p.get("billing_code_modifier")),
-                    p.get("expiration_date"), p.get("additional_information"),
-                    found, missing]
+                    join(p.get("billing_code_modifier")), found, missing,
+                    p.get("expiration_date"), ARRANGEMENTS.get(arrangement, arrangement),
+                    item.get("billing_code_type_version"), item.get("description"),
+                    p.get("additional_information")]
 
 
-def add_sheet(wb, name, headers, rows):
+def add_sheet(wb, name, columns, rows, styles):
     ws = wb.add_worksheet(name)
-    ws.set_column(0, len(headers) - 1, 22)
     ws.freeze_panes(1, 0)
-    ws.write_row(0, 0, headers, wb.add_format({"bold": True}))
+    ws.set_row(0, 32)
+    for i, (title, group, width, _) in enumerate(columns):
+        ws.set_column(i, i, width)
+        ws.write(0, i, title, styles[group])
+    priced = columns[0][0] == "Code Type"
     count = 0
     for count, row in enumerate(rows, 1):
         ws.write_row(count, 0, row)
-    ws.autofilter(0, 0, count, len(headers) - 1)
+        if priced and row[RATE_COLUMN] is not None:
+            style = "percent" if row[RATE_COLUMN - 1] == "percentage" else "dollar"
+            ws.write_number(count, RATE_COLUMN, row[RATE_COLUMN], styles[style])
+    ws.autofilter(0, 0, count, len(columns) - 1)
     print(f"{name}: {count:,} rows", flush=True)
+    return count
+
+
+PROVIDER_COLUMNS = [(title, "Provider", width, meaning) for title, width, meaning in (
+    ("Provider Group ID", 20, "Links to Provider Group IDs in the Rates sheets"),
+    ("Network Name", 20, "Provider network"),
+    ("Tax ID Type", 14, "ein (employer tax ID) or npi"),
+    ("Tax ID (TIN)", 16, "Tax identification number of the billing entity"),
+    ("Provider / Business Name", 44, "Name of the billing business"),
+    ("NPI", 14, "National Provider Identifier (10 digits)"),
+)]
+
+
+def write_overview(ws, wb, path, sheets):
+    bold = wb.add_format({"bold": True})
+    title = wb.add_format({"bold": True, "font_size": 16})
+    ws.set_column(0, 0, 32)
+    ws.set_column(1, 1, 80)
+    name, kind, updated = read_metadata(path)
+    lines = [("MagnaCare In-Network Rates", None), ("", None),
+             ("Payer Name", name), ("Payer Type", kind), ("File Last Updated", updated), ("", None),
+             ("SHEET", "ROWS")] + [(n, f"{c:,}") for n, c in sheets] + [
+             ("", None), ("HOW TO READ", None),
+             ("Step 1", "In a Rates sheet, filter Billing Code to find a service"),
+             ("Step 2", "Check Rate Type, Billing Class and POS before comparing rates"),
+             ("Step 3", "Search the Provider Group ID in the Providers sheet"),
+             ("", None), ("RATES COLUMNS", "MEANING")] + [(c[0], c[3]) for c in RATE_COLUMNS] + [
+             ("", None), ("PROVIDERS COLUMNS", "MEANING")] + [(c[0], c[3]) for c in PROVIDER_COLUMNS]
+    for r, (left, right) in enumerate(lines):
+        style = title if r == 0 else bold if left.isupper() else None
+        ws.write(r, 0, left, style)
+        if right is not None:
+            ws.write(r, 1, right, bold if left.isupper() else None)
 
 
 def main():
@@ -127,11 +185,22 @@ def main():
     wb = xlsxwriter.Workbook(a.output, {"constant_memory": True,
                                         "strings_to_formulas": False,
                                         "strings_to_urls": False})
-    add_sheet(wb, "Providers", PROVIDER_HEADERS, provider_rows(a.input))
+    styles = {group: wb.add_format({"bold": True, "font_color": "white", "bg_color": color,
+                                    "text_wrap": True, "valign": "vcenter"})
+              for group, color in COLORS.items()}
+    styles["dollar"] = wb.add_format({"num_format": "$#,##0.00"})
+    styles["percent"] = wb.add_format({"num_format": '0.00"%"'})
+
+    overview = wb.add_worksheet("Overview")  # filled last, once row counts are known
+    sheets = []
     rows = rate_rows(a.input)
     for number, first in enumerate(rows, 1):  # one pass, new sheet when full
-        add_sheet(wb, f"Rates_{number}", RATE_HEADERS,
-                  chain([first], islice(rows, PART_ROWS - 1)))
+        name = f"Rates_{number}"
+        sheets.append((name, add_sheet(wb, name, RATE_COLUMNS,
+                                       chain([first], islice(rows, PART_ROWS - 1)), styles)))
+    sheets.append(("Providers", add_sheet(wb, "Providers", PROVIDER_COLUMNS,
+                                          provider_rows(a.input), styles)))
+    write_overview(overview, wb, a.input, sheets)
     print("Saving workbook, please wait...", flush=True)
     wb.close()
     print(f"Done: {a.output}")
