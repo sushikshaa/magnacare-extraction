@@ -1,72 +1,74 @@
-# MagnaCare In-Network Rate Extraction
+# MagnaCare In-Network Rates
 
-A Python tool that converts the MagnaCare PPO in-network file (CMS Transparency in Coverage, JSON) into a structured, readable Excel workbook.
+Turns MagnaCare PPO's nested in-network JSON (473 MB, CMS Transparency in Coverage) into a clean PR and NR Excel workbook.
 
-## Features
+**[⬇ Download the workbook](https://github.com/sushikshaa/magnacare-extraction/releases/latest)**
 
-- Processes large files record by record using `ijson`
-- Organises rates by service, price, place of service and provider
-- Includes an **Overview** sheet with a column guide
-- Splits rates across sheets to stay within Excel's row limit
+## Summary
 
-## Results
-
-| Metric | Value |
+| Item | Value |
 |---|---|
-| Source file last updated | 2026-12-16 |
+| Source file | `MagnaCarePPO_In-Network.json` |
+| Source last updated | 2026-12-16 |
+| Provider groups in source | 621 |
 | Service entries | 35,194 |
-| Provider groups | 621 |
-| Rate rows | 1,887,431 |
-| Provider rows | 202,441 |
+| PR rows | 202,433 |
+| NR rows | 5,909,607 |
 
-## Release
+## File structure
 
-The full Excel output is too large to store in the repository code, so it is published as a release asset.
+```text
+magnacare-extraction/
+├── data/                     # source file (not in Git)
+├── output/                   # generated workbook (not in Git)
+├── src/
+│   └── extract_magnacare.py  # extraction script
+├── .gitignore
+├── README.md
+└── requirements.txt
+```
 
-**[Download the latest release](https://github.com/sushikshaa/magnacare-extraction/releases/latest)**
+## Workbook
 
-| Detail | Value |
+| Sheet | Contents |
 |---|---|
-| Version | v1.0 |
-| File | `magnacare_ppo.xlsx` |
-| Source file date | 2026-12-16 |
+| Overview | Row counts, column guide, code key |
+| PR | `provider_group_id`, `npi`, `tinT`, `tin` |
+| NR_1 to NR_6 | `provider_group_id`, `bC`, `bCT`, `bCls`, `bCModifier`, `svcCode`, `negT`, `negR`, `negA` |
 
-Download the file and open it in desktop Excel. It may take a while to load.
+PR and NR link on `provider_group_id`. NR is split because Excel limits rows per sheet.
 
-## Workbook structure
+## Codes
 
-| Sheet | Description |
+| Field | Meaning |
 |---|---|
-| Overview | File details and column definitions |
-| Rates_1, Rates_2 | Negotiated rates by billing code |
-| Providers | Tax ID, business name and NPI |
+| `bCls` | 1 Institutional · 2 Professional |
+| `negT` | 1 Negotiated · 2 Derived · 3 Fee schedule · 4 Percentage · 5 Per diem |
+| `negA` | 1 Fee-for-service · 2 Bundle · 3 Capitation |
+| `tinT` | 1 EIN · 2 NPI |
 
-Rates and providers are linked by **Provider Group ID**.
+## Setup and run
 
-## Getting started
-
-**Requirements:** Python 3
+Requires Python 3. Put the source file in `data/` and create an `output/` folder.
 
 ```bash
 pip install -r requirements.txt
 python src/extract_magnacare.py data/MagnaCarePPO_In-Network.json -o output/magnacare_ppo.xlsx
 ```
 
-Place the source file in `data/` and create an `output/` folder before running.
+**Libraries:** `ijson` reads the large file record by record; `xlsxwriter` writes the workbook.
+
+## How it works
+
+1. Reads provider references and builds PR.
+2. Reads services and builds one NR row per provider group per price.
+3. Applies the code mappings and removes TIN hyphens and duplicate rows.
+4. Writes the sheets and the Overview.
 
 ## Data notes
 
-- All rates expire on **2026-12-31**
-- `percentage` rates are a share of billed charges, not dollar amounts
-- 26 Provider Group IDs have no details in the source file (196,828 rate rows affected)
-- 4,424 cases have rows that differ only in price
-- POS descriptions cover common codes only; others show as "not in mapping"
-
-## Project structure
-
-```text
-magnacare-extraction/
-├── src/extract_magnacare.py
-├── requirements.txt
-└── README.md
-```
+- `null` means the source file has no value
+- When `negT` is 4, `negR` is a percentage, not dollars
+- 26 group IDs used in NR are not defined in the source (301,983 NR rows)
+- 8 duplicate provider rows were removed
+- Several service codes or modifiers in one cell are comma-separated
